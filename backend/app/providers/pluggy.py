@@ -1,0 +1,1462 @@
+import asyncio
+import calendar
+import hashlib
+import json
+import logging
+import time
+from datetime import date
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Literal, Optional
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+
+from app.core.config import get_settings
+from app.providers.base import (
+    AccountData,
+    BankProvider,
+    BillData,
+    ConnectionData,
+    ConnectTokenData,
+    HoldingData,
+    HoldingTradeData,
+    RefreshOutcome,
+    ReservedBalanceData,
+    TransactionData,
+    mask_last4,
+)
+from app.providers.pluggy_constants import pluggy_icon_for_compe
+
+logger = logging.getLogger(__name__)
+
+# How long to wait for Pluggy to finish syncing with the bank before giving up
+# and reading whatever Pluggy already has. Pluggy docs describe credential
+# connectors completing in tens of seconds; we cap at 90s to keep manual sync
+# requests bounded.
+PLUGGY_REFRESH_TIMEOUT_SECONDS = 90
+PLUGGY_REFRESH_POLL_INTERVAL = 3.0
+
+# Item statuses we treat as terminal when polling /items/{id}.
+# https://docs.pluggy.ai/docs/item-lifecycle
+_PLUGGY_TERMINAL_STATUSES = {
+    "UPDATED",
+    "LOGIN_ERROR",
+    "OUTDATED",
+    "WAITING_USER_INPUT",
+}
+
+# Pluggy 400 ``codeDescription`` values that genuinely require the user to
+# re-authenticate through the widget (MFA path). Every other 400 — items
+# under MeuPluggy that can't be PATCHed, transient rate limits, etc. — is
+# treated as a soft failure: we fall back to reading whatever Pluggy
+# already has rather than punishing the user with a reconnect prompt.
+_PLUGGY_REFRESH_USER_ACTION_CODES = {
+    "MFA_PARAMERTER_WAS_ALREADY_USED_ERROR",
+    "CONNECTOR_REQUIRED_PARAMETER_VALIDATION_ERROR",
+}
+
+PLUGGY_API_BASE = "https://api.pluggy.ai"
+
+
+def _compe_from_transfer_number(transfer_number) -> Optional[str]:
+    """Extract the 3-digit COMPE bank code from a Pluggy ``transferNumber``.
+
+    Format is ``"<compe>/<branch>/<account>"`` (e.g. ``"260/0001/06809695-5"``).
+    Returns the zero-padded code, or None when absent/unparseable.
+    """
+    if not isinstance(transfer_number, str) or "/" not in transfer_number:
+        return None
+    code = transfer_number.split("/", 1)[0].strip()
+    return code.zfill(3) if code.isdigit() else None
+
+
+def _add_months(d: date, months: int) -> date:
+    """Advance a date by N months, clamping the day to the target month's length."""
+    month_index = d.month - 1 + months
+    year = d.year + month_index // 12
+    month = month_index % 12 + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+
+
+# Public, community-maintained mirror of the Bacen (Central Bank) COMPE
+# participant registry — free, no API key, no rate limits seen in practice.
+# https://brasilapi.com.br/api/banks/v1/{code}
+BRASIL_API_BANKS_URL = "https://brasilapi.com.br/api/banks/v1"
+_BANK_INFO_CACHE_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days — COMPE codes are static
+
+
+async def _lookup_bank_info(compe: str) -> Optional[dict]:
+    """Best-effort ``{"name", "logo_url"}`` for a COMPE code via BrasilAPI.
+
+    Cached in Redis since a bank's registered name/logo effectively never
+    change. A lookup failure (network, cache, anything) must never break
+    sync — it just means the affected accounts fall back to the connection's
+    own institution fields, same as any Pluggy connection without this hint.
+
+    Gated by ``brasilapi_institution_lookup_enabled``: this is the only place
+    a COMPE code leaves the server, so deploys must opt in before any call
+    to BrasilAPI is made.
+    """
+    if not get_settings().brasilapi_institution_lookup_enabled:
+        return None
+
+    from app.core.redis import get_redis
+
+    cache_key = f"pluggy:bank_info:{compe}"
+    redis_client = None
+    try:
+        redis_client = await get_redis()
+        cached = await redis_client.get(cache_key)
+        if cached is not None:
+            return json.loads(cached) if cached else None
+    except Exception:
+        redis_client = None
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{BRASIL_API_BANKS_URL}/{int(compe)}")
+            resp.raise_for_status()
+            payload = resp.json()
+            # `name` (e.g. "BCO XP S.A.") is short, matching the style Pluggy
+            # itself uses for account names — `fullName` is the full legal
+            # razão social and too long for an institution label.
+            name = payload.get("name") or None
+            logo_url = payload.get("logo_url") or None
+            info = {"name": name, "logo_url": logo_url} if name else None
+    except Exception:
+        logger.warning(
+            "BrasilAPI bank-info lookup failed for COMPE %s", compe, exc_info=True
+        )
+        return None
+
+    if redis_client is not None:
+        try:
+            await redis_client.set(
+                cache_key, json.dumps(info) if info else "", ex=_BANK_INFO_CACHE_TTL_SECONDS
+            )
+        except Exception:
+            pass
+    return info
+
+
+async def _annotate_institutions(
+    raw_accounts: list[dict], accounts: list[AccountData]
+) -> None:
+    """Tell apart same-subtype accounts that belong to different legal
+    institutions under one Pluggy connection.
+
+    Pluggy is normally one institution per connection, but a banking group
+    with a brokerage arm (e.g. XP) reports both the bank's checking account
+    and the brokerage's settlement account as BANK/CHECKING_ACCOUNT — same
+    `type`, no field distinguishes them except the COMPE code embedded in
+    `bankData.transferNumber`. When every account of a given `type` in this
+    connection shares one COMPE code (the common case: one checking + one
+    savings, same bank), nothing is ambiguous and no account is touched.
+    Only when a `type` collides across more than one COMPE code do we
+    resolve and set the institution_* hint fields — which `_resolve_institution`
+    (connection_service.py) turns into an `Institution` row, same mechanism
+    SimpleFIN already uses for its own multi-institution connections
+    (issue #345).
+    """
+    codes_by_external_id: dict[str, str] = {}
+    codes_by_type: dict[str, set[str]] = {}
+    for raw, acc in zip(raw_accounts, accounts):
+        code = _compe_from_transfer_number((raw.get("bankData") or {}).get("transferNumber"))
+        if not code:
+            continue
+        codes_by_external_id[acc.external_id] = code
+        codes_by_type.setdefault(acc.type, set()).add(code)
+
+    ambiguous_types = {t for t, codes in codes_by_type.items() if len(codes) > 1}
+    if not ambiguous_types:
+        return
+
+    for acc in accounts:
+        if acc.type not in ambiguous_types:
+            continue
+        code = codes_by_external_id.get(acc.external_id)
+        if not code:
+            continue
+        info = await _lookup_bank_info(code)
+        if info:
+            acc.institution_external_id = code
+            acc.institution_name = info["name"]
+            acc.institution_logo_url = info["logo_url"]
+
+
+def _resolve_connector_logo(connector: dict, accounts: list[dict]) -> Optional[str]:
+    """Institution logo URL for a Pluggy connection, or None.
+
+    Real connectors expose the bank logo directly in ``imageUrl`` (e.g.
+    Nubank -> ``.../212.svg``). The demo "MeuPluggy" connector returns the
+    generic ``sandbox.svg`` placeholder instead — in that case fall back to
+    the real bank's icon resolved from an account's COMPE code. If neither is
+    available, return None so the frontend shows the account-type icon.
+    """
+    image = connector.get("imageUrl")
+    if image and not image.rstrip("/").endswith("/sandbox.svg"):
+        return image
+    for acc in accounts:
+        compe = _compe_from_transfer_number((acc.get("bankData") or {}).get("transferNumber"))
+        icon = pluggy_icon_for_compe(compe)
+        if icon:
+            return icon
+    return None
+
+
+def _parse_day(value) -> Optional[int]:
+    """Extract day-of-month from a Pluggy ISO date string (yyyy-mm-dd or datetime)."""
+    if not value:
+        return None
+    try:
+        return int(str(value)[8:10])
+    except (ValueError, IndexError):
+        return None
+
+
+def _decimal_or_none(value) -> Optional[Decimal]:
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except (ValueError, TypeError, InvalidOperation):
+        return None
+
+
+# `AssetValue.gross_amount` is Numeric(15, 6): at most 9 integer digits.
+_GROSS_LIMIT = Decimal("1000000000")
+
+
+def _storable_gross(value) -> Optional[Decimal]:
+    """The gross amount, or None when the column can't hold it (even once
+    rounded to its 6 decimals); the net amount still records the value."""
+    gross = _decimal_or_none(value)
+    if gross is None or not gross.is_finite() or abs(gross) >= _GROSS_LIMIT:
+        return None
+    if abs(gross.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)) >= _GROSS_LIMIT:
+        return None
+    return gross
+
+
+def _consolidated_credit_balance_group(
+    credit_data: dict, account_balance, currency: str,
+) -> Optional[str]:
+    balance = _decimal_or_none(account_balance)
+    if balance is None:
+        return None
+
+    for line in credit_data.get("disaggregatedCreditLimits") or []:
+        if not isinstance(line, dict):
+            continue
+        if str(line.get("consolidationType") or "").upper() != "CONSOLIDADO":
+            continue
+        if str(line.get("creditLineLimitType") or "").upper() != "LIMITE_CREDITO_TOTAL":
+            continue
+        used = _decimal_or_none(line.get("usedAmount"))
+        if used is None or used != balance:
+            continue
+
+        limit = _decimal_or_none(line.get("customizedLimitAmount"))
+        if limit is None:
+            limit = _decimal_or_none(line.get("limitAmount"))
+        if limit is None:
+            continue
+        identity = {
+            "currency": currency,
+            "line_name": str(line.get("lineName") or "").upper(),
+            "limit": str(limit.normalize()),
+            "used": str(used.normalize()),
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+    return None
+
+
+def _date_or_none(value) -> Optional[date]:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+# Fields from Pluggy /investments we promote to HoldingData top-level.
+# Everything else is preserved verbatim in `metadata` so we don't lose
+# information we might want later (status, rates, issuer, institution,
+# nested `metadata` for pensions, etc.) without tying our schema to Pluggy.
+_HOLDING_PROMOTED_KEYS = {
+    "id", "balance", "currencyCode", "quantity", "value",
+    "amountOriginal", "dueDate", "isin", "issueDate",
+}
+
+# Pluggy `type` values where `issueDate` equals the user's purchase date.
+# For EQUITY/MUTUAL_FUND/ETF, issueDate is when the fund/stock was created
+# — potentially years before the user bought in. Using it as purchase_date
+# would produce badly-wrong evolution charts, so we skip it for those.
+_ISSUE_DATE_IS_PURCHASE_DATE = {"FIXED_INCOME", "COE"}
+
+# Pluggy `type` values of exchange-traded positions (stocks, units, FIIs,
+# BDRs and ETFs): their `quantity` is a share count and their trades replay
+# onto it. Fixed income, funds and pensions are left out for now.
+_EXCHANGE_TRADED_TYPES = {"EQUITY", "ETF"}
+
+# Pluggy investment transaction types that move the position. INTEREST
+# (dividends, JCP), TAX, TRANSFER and AMORTIZATION rows carry no quantity
+# change the ledger can replay, so they stay out of it.
+_TRADE_KINDS: dict[str, Literal["buy", "sell"]] = {"BUY": "buy", "SELL": "sell"}
+
+
+def _finite_decimal_or_none(value) -> Optional[Decimal]:
+    """A trade figure as a Decimal, or None when it is missing or unusable.
+
+    NaN and infinities parse (JSON accepts them too) but break comparisons
+    and arithmetic: `Decimal("NaN") <= 0` raises. They read as missing, as
+    do booleans.
+    """
+    if isinstance(value, bool):
+        return None
+    parsed = _decimal_or_none(value)
+    return parsed if parsed is not None and parsed.is_finite() else None
+
+
+def _sum_expenses(expenses) -> Decimal:
+    """Total fee of a trade from Pluggy's `expenses` breakdown.
+
+    Every numeric entry (brokerage, settlement, clearing, exchange, custody,
+    taxes) is part of what executing the trade cost; null entries and an
+    absent block count as zero.
+    """
+    if not isinstance(expenses, dict):
+        return Decimal("0")
+    total = Decimal("0")
+    for value in expenses.values():
+        amount = _finite_decimal_or_none(value)
+        if amount is not None and amount > 0:
+            total += amount
+    return total
+
+
+def _build_trade_data(tx: dict) -> Optional[HoldingTradeData]:
+    """Map one row of /investments/{id}/transactions to a ledger trade.
+
+    Returns None for rows that are not a buy or a sell, or that lack what a
+    trade needs (id, date, a positive quantity, a price). `movementType` is
+    not used: Pluggy reports it inverted on some rows.
+    """
+    tx_type = tx.get("type")
+    kind = _TRADE_KINDS.get(tx_type.upper()) if isinstance(tx_type, str) else None
+    tx_id = tx.get("id")
+    if kind is None or not tx_id:
+        return None
+    quantity = _finite_decimal_or_none(tx.get("quantity"))
+    if quantity is None or quantity <= 0:
+        return None
+    price = _finite_decimal_or_none(tx.get("value"))
+    if price is None:
+        amount = _finite_decimal_or_none(tx.get("amount"))
+        price = abs(amount) / quantity if amount is not None else None
+    if price is None or price < 0:
+        return None
+    trade_date = _date_or_none(tx.get("tradeDate") or tx.get("date"))
+    if trade_date is None:
+        return None
+    return HoldingTradeData(
+        external_id=str(tx_id),
+        kind=kind,
+        date=trade_date,
+        quantity=quantity,
+        price=price,
+        fee=_sum_expenses(tx.get("expenses")),
+    )
+
+
+def _note_key(trade: HoldingTradeData, expenses) -> Optional[tuple]:
+    """Which brokerage note a row's `expenses` block belongs to.
+
+    Pluggy repeats the note's fee total on every execution row of that note,
+    across tickers, so rows of one trade date that carry the very same block
+    are one note. None when the row has no fee to share.
+    """
+    if not isinstance(expenses, dict) or _sum_expenses(expenses) == 0:
+        return None
+    block = tuple(sorted((str(k), str(v)) for k, v in expenses.items()))
+    return (trade.date, block)
+
+
+def _split_note_fees(rows: list[tuple[HoldingTradeData, object]]) -> None:
+    """Spread each brokerage note's fee over its rows by traded amount.
+
+    `rows` pairs each trade with the `expenses` block it came with, for every
+    exchange-traded position of the item, since one note covers all tickers
+    traded that day. Summing the block per row would charge the note once per
+    execution. Shares are whole cents (the ledger stores two places): each
+    row first gets its exact share rounded down, then the cents left over go
+    one each to the rows that lost the most to that rounding, so a note's
+    shares add up to exactly its total and none is negative. A total finer
+    than a cent leaves its sub-cent residue on the largest row. A note whose
+    rows all have a zero price is split by quantity instead, so it is still
+    charged once. A row alone in its note keeps its fee.
+    """
+    notes: dict[tuple, list[HoldingTradeData]] = {}
+    for trade, expenses in rows:
+        key = _note_key(trade, expenses)
+        if key is not None:
+            notes.setdefault(key, []).append(trade)
+
+    cent = Decimal("0.01")
+    for trades in notes.values():
+        if len(trades) < 2:
+            continue
+        total_fee = trades[0].fee
+        weights = [t.quantity * t.price for t in trades]
+        total_weight = sum(weights, Decimal("0"))
+        if total_weight <= 0:
+            # Every row traded at zero price: amounts cannot weigh the note,
+            # but quantities (always positive) can.
+            weights = [t.quantity for t in trades]
+            total_weight = sum(weights, Decimal("0"))
+        exact = [total_fee * weight / total_weight for weight in weights]
+        shares = [value.quantize(cent, rounding=ROUND_DOWN) for value in exact]
+        leftover_cents = int(
+            ((total_fee - sum(shares, Decimal("0"))) / cent).to_integral_value(rounding=ROUND_DOWN)
+        )
+        # Largest rounding loss first; the sort is stable, so ties keep row order.
+        order = sorted(range(len(trades)), key=lambda i: exact[i] - shares[i], reverse=True)
+        for i in order[:leftover_cents]:
+            shares[i] += cent
+        largest = max(range(len(trades)), key=lambda i: weights[i])
+        shares[largest] += total_fee - sum(shares, Decimal("0"))
+        for trade, share in zip(trades, shares):
+            trade.fee = share
+
+
+
+def _build_holding_data(inv: dict) -> HoldingData:
+    """Map a Pluggy investment payload to HoldingData.
+
+    `balance` is chosen over `amount` for current value: Pluggy documents
+    balance as net of taxes/fees (what a user could actually withdraw),
+    while amount is gross. The gross figure is kept in metadata for users
+    who care about the distinction.
+    """
+    current_value = _decimal_or_none(inv.get("balance")) or Decimal("0")
+    quantity = _decimal_or_none(inv.get("quantity"))
+    pluggy_status = (inv.get("status") or "").upper()
+    pluggy_type = (inv.get("type") or "").upper()
+
+    purchase_date: Optional[date] = None
+    if pluggy_type in _ISSUE_DATE_IS_PURCHASE_DATE:
+        purchase_date = _date_or_none(inv.get("issueDate"))
+
+    metadata = {k: v for k, v in inv.items() if k not in _HOLDING_PROMOTED_KEYS}
+
+    # A fully withdrawn position reports zero (or absent) balance and
+    # quantity. When the status is TOTAL_WITHDRAWAL but the same payload
+    # still carries a nonzero balance or quantity, the status is stale or
+    # transient and the position is still open, so it must not be marked
+    # as sold (issue #819). Negative figures count as open too: hiding them
+    # would drop a real balance from the user's view.
+    position_has_value = current_value != 0 or (quantity is not None and quantity != 0)
+    is_withdrawn = pluggy_status == "TOTAL_WITHDRAWAL" and not position_has_value
+
+    return HoldingData(
+        external_id=str(inv["id"]),
+        name=inv.get("name") or "Investment",
+        currency=inv.get("currencyCode") or "BRL",
+        current_value=current_value,
+        gross_value=_storable_gross(inv.get("amount")),
+        quantity=quantity,
+        unit_price=_decimal_or_none(inv.get("value")),
+        purchase_price=_decimal_or_none(inv.get("amountOriginal")),
+        purchase_date=purchase_date,
+        isin=inv.get("isin") or None,
+        maturity_date=_date_or_none(inv.get("dueDate")),
+        value_date=_date_or_none(inv.get("date")),
+        is_withdrawn=is_withdrawn,
+        metadata=metadata or None,
+    )
+
+
+# Execution costs in Pluggy's `expenses` breakdown. Income tax withheld on
+# a redemption is deliberately excluded: performance is measured on gross
+# (pre-tax) values, so the tax is not an investment loss.
+_TRADE_FEE_KEYS = (
+    "serviceTax",
+    "brokerageFee",
+    "tradingAssetsNoticeFee",
+    "maintenanceFee",
+    "settlementFee",
+    "clearingFee",
+    "stockExchangeFee",
+    "custodyFee",
+    "operatingFee",
+    "other",
+)
+
+
+def _build_holding_trade_data(raw: dict) -> Optional[HoldingTradeData]:
+    """Map a Pluggy investment transaction to a trade for the on-request
+    import (`get_holding_trades`), or None for rows that do not change the
+    position (interest, dividends, taxes) or lack what a trade needs.
+
+    Unlike `_build_trade_data` (exchange-traded positions read with the
+    holdings), the price comes from the trade's cash `amount` and the fee
+    leaves out income tax, since performance is measured on gross values."""
+    trade_id = raw.get("id")
+    kind = _TRADE_KINDS.get(str(raw.get("type") or "").upper())
+    trade_date = _date_or_none(raw.get("tradeDate") or raw.get("date"))
+    quantity = _decimal_or_none(raw.get("quantity"))
+    amount = _decimal_or_none(raw.get("amount"))
+    if not trade_id or kind is None or trade_date is None or not quantity or quantity <= 0:
+        return None
+    price = _decimal_or_none(raw.get("value"))
+    if amount is not None and amount > 0:
+        # `amount` is the exact cash value of the trade; derive the unit
+        # price from it so quantity * price reproduces it.
+        price = amount / quantity
+    if price is None or price <= 0:
+        return None
+    expenses = raw.get("expenses") or {}
+    fee = sum(
+        (_decimal_or_none(expenses.get(key)) or Decimal("0") for key in _TRADE_FEE_KEYS),
+        Decimal("0"),
+    )
+    return HoldingTradeData(
+        external_id=str(trade_id),
+        kind=kind,
+        date=trade_date,
+        quantity=quantity,
+        price=price,
+        fee=fee,
+    )
+
+
+def _build_bill_data(raw: dict) -> Optional[BillData]:
+    """Map a Pluggy bill payload to BillData.
+
+    Returns None when required anchors (id, dueDate, totalAmount) are missing
+    or unparseable — the caller drops those rows rather than failing the whole
+    sync. Negative `totalAmount` is preserved (not abs'd): a negative bill
+    means the bank owes the user money, and silently flipping the sign would
+    hide that fact in reports.
+
+    Provider-specific extras (financeCharges, payments, allowsInstallments,
+    etc.) survive in `raw_data` and can be promoted to first-class columns
+    later if/when the read path actually needs them.
+    """
+    bill_id = raw.get("id")
+    due_date = _date_or_none(raw.get("dueDate"))
+    total_amount = _decimal_or_none(raw.get("totalAmount"))
+    if not bill_id or due_date is None or total_amount is None:
+        return None
+
+    return BillData(
+        external_id=str(bill_id),
+        due_date=due_date,
+        total_amount=total_amount,
+        currency=raw.get("totalAmountCurrencyCode") or "BRL",
+        minimum_payment=_decimal_or_none(raw.get("minimumPaymentAmount")),
+        raw_data=raw,
+    )
+
+
+def _reserved_balances(account: dict) -> Optional[list[ReservedBalanceData]]:
+    """Reserved/earmarked funds the account holds, or None when unreported.
+
+    Pluggy exposes Mercado Pago cofrinhos and other "saldo reservado" in
+    ``bankData.reservedBalances`` without documenting whether they are inside
+    ``balance``. They are stored and shown separately, never added to a total
+    (ADR 0022).
+
+    None means the collection is unreported or cannot be read in full, so
+    stored rows stay as they are. Only an explicitly empty collection means
+    there are no active reservations. ``availableAmounts`` carries one entry
+    per remuneration band, summed per currency; any unreadable entry or band
+    makes the entire collection unknown rather than silently dropping money.
+    """
+    bank_data = account.get("bankData")
+    if not isinstance(bank_data, dict):
+        return None
+    if bank_data.get("hasReservedBalance") is False:
+        return []
+    raw = bank_data.get("reservedBalances")
+    if not isinstance(raw, list):
+        return None
+    if not raw:
+        return []
+
+    rows: list[ReservedBalanceData] = []
+    complete = True
+    for entry in raw:
+        if not isinstance(entry, dict):
+            complete = False
+            continue
+        identification = entry.get("identification")
+        if not isinstance(identification, (str, int)) or isinstance(identification, bool):
+            complete = False
+            continue
+        external_id = str(identification).strip()
+        if not external_id:
+            complete = False
+            continue
+        raw_name = entry.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        # One entry per remuneration band: sum them per currency. `remuneration`
+        # is display metadata and never adjusts the amount.
+        totals: dict[str, Decimal] = {}
+        bands = entry.get("availableAmounts")
+        if not isinstance(bands, list) or not bands:
+            complete = False
+            continue
+        for band in bands:
+            if not isinstance(band, dict):
+                complete = False
+                continue
+            currency = band.get("currencyCode")
+            if not isinstance(currency, str) or not currency:
+                complete = False
+                continue
+            amount = _decimal_or_none(band.get("amount"))
+            if amount is None or not amount.is_finite() or amount < 0:
+                complete = False
+                continue
+            totals[currency] = totals.get(currency, Decimal(0)) + amount
+        for currency, amount in totals.items():
+            rows.append(
+                ReservedBalanceData(
+                    external_id=external_id, name=name, currency=currency, amount=amount
+                )
+            )
+
+    if not complete or not rows:
+        logger.warning(
+            "Pluggy reported incomplete reserved balances for account %s; "
+            "keeping stored rows",
+            account.get("id"),
+        )
+        return None
+    rows.sort(key=lambda r: (r.external_id, r.currency))
+    return rows
+
+
+def _auto_invested_balance(account: dict) -> Decimal:
+    """Amount of the account balance that Pluggy has auto-invested.
+
+    Pluggy reports this in ``bankData.automaticallyInvestedBalance`` (for
+    example a checking account whose free slot is auto-applied to a CDB).
+    The same money is also listed by the provider's investments endpoint,
+    so counting it in the cash balance too would count it twice
+    (issue #843).
+    """
+    bank_data = account.get("bankData")
+    if not isinstance(bank_data, dict):
+        return Decimal(0)
+    raw = bank_data.get("automaticallyInvestedBalance")
+    if raw is None or isinstance(raw, bool):
+        return Decimal(0)
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return Decimal(0)
+    return value if value.is_finite() and value >= 0 else Decimal(0)
+
+
+def _auto_invested_portion(account: dict) -> Decimal:
+    """Part of the reported balance that is auto-invested, clamped to [0, balance].
+
+    Pluggy's ``balance`` includes ``bankData.automaticallyInvestedBalance``.
+    The provider only reports the portion here; the sync decides whether to
+    subtract it (only when a live holding is counted for the account). A malformed
+    payload or a non-positive balance yields zero, so the cash balance can
+    never turn negative because of this field.
+    """
+    balance = Decimal(str(account.get("balance", 0)))
+    if balance <= 0:
+        return Decimal(0)
+    return min(_auto_invested_balance(account), balance)
+
+
+def _build_account_data(acc: dict, type_mapper) -> AccountData:
+    """Map a Pluggy account payload to AccountData, including creditData when present."""
+    account_type = type_mapper(acc.get("type", ""), acc.get("subtype"))
+    credit_data = acc.get("creditData") or {}
+
+    credit_limit: Optional[Decimal] = None
+    statement_close_day: Optional[int] = None
+    payment_due_day: Optional[int] = None
+    minimum_payment: Optional[Decimal] = None
+    card_brand: Optional[str] = None
+    card_level: Optional[str] = None
+    shared_balance_group: Optional[str] = None
+
+    if account_type == "credit_card" and credit_data:
+        raw_limit = credit_data.get("creditLimit")
+        if raw_limit is not None:
+            credit_limit = Decimal(str(raw_limit))
+        statement_close_day = _parse_day(credit_data.get("balanceCloseDate"))
+        payment_due_day = _parse_day(credit_data.get("balanceDueDate"))
+        raw_min = credit_data.get("minimumPayment")
+        if raw_min is not None:
+            minimum_payment = Decimal(str(raw_min))
+        card_brand = credit_data.get("brand") or None
+        card_level = credit_data.get("level") or None
+        shared_balance_group = _consolidated_credit_balance_group(
+            credit_data, acc.get("balance"), acc.get("currencyCode") or "USD"
+        )
+
+    account_currency = acc.get("currencyCode", "USD")
+
+    return AccountData(
+        external_id=acc["id"],
+        name=acc["name"],
+        type=account_type,
+        balance=Decimal(str(acc.get("balance", 0))),
+        currency=account_currency,
+        credit_limit=credit_limit,
+        statement_close_day=statement_close_day,
+        payment_due_day=payment_due_day,
+        minimum_payment=minimum_payment,
+        card_brand=card_brand,
+        card_level=card_level,
+        # Brazil has no IBAN; Pluggy's `number` is the branch/account number
+        # (or the card number for credit cards), which serves the same purpose.
+        masked_number=mask_last4(acc.get("number")),
+        shared_balance_group=shared_balance_group,
+        auto_invested_balance=(
+            Decimal(0) if account_type == "credit_card" else _auto_invested_portion(acc)
+        ),
+        reserved_balances=_reserved_balances(acc),
+    )
+
+
+class PluggyProvider(BankProvider):
+    """Pluggy (MeuPluggy) open finance provider.
+
+    Uses the Pluggy Connect Widget flow:
+    1. Backend creates a connect token for the frontend widget
+    2. Widget handles bank selection, login, and MFA
+    3. Widget returns an Item ID which is used as the connection identifier
+    """
+
+    _api_key: Optional[str] = None
+    _api_key_expires_at: float = 0
+    _credential_key: tuple[str, str] | None = None
+
+    @property
+    def name(self) -> str:
+        return "pluggy"
+
+    @property
+    def rereads_by_date(self) -> bool:
+        return True
+
+    @property
+    def flow_type(self) -> str:
+        return "widget"
+
+    async def _ensure_api_key(self) -> str:
+        """Get a valid API key, refreshing if expired or about to expire (<5min remaining)."""
+        now = time.time()
+        settings = self.settings
+        credential_key = (settings.pluggy_client_id, settings.pluggy_client_secret.get_secret_value())
+        if self._credential_key == credential_key and self._api_key and (self._api_key_expires_at - now) > 300:
+            return self._api_key
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{PLUGGY_API_BASE}/auth",
+                json={
+                    "clientId": settings.pluggy_client_id,
+                    "clientSecret": settings.pluggy_client_secret.get_secret_value(),
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        PluggyProvider._api_key = data["apiKey"]
+        PluggyProvider._credential_key = credential_key
+        # Pluggy API keys last 2 hours
+        PluggyProvider._api_key_expires_at = now + 7200
+        # Another credential rotation may finish authentication before this
+        # coroutine resumes; return the token from this request's credentials.
+        return data["apiKey"]
+
+    async def _headers(self) -> dict:
+        api_key = await self._ensure_api_key()
+        return {
+            "X-API-KEY": api_key,
+            "Content-Type": "application/json",
+        }
+
+    async def create_connect_token(
+        self, client_user_id: str, item_id: str | None = None
+    ) -> ConnectTokenData:
+        """Create a connect token for the Pluggy Connect Widget.
+
+        When item_id is provided, the widget opens in update mode for re-authentication.
+        """
+        headers = await self._headers()
+        body: dict = {"clientUserId": client_user_id}
+        if item_id:
+            body["itemId"] = item_id
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{PLUGGY_API_BASE}/connect_token",
+                headers=headers,
+                json=body,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return ConnectTokenData(access_token=data["accessToken"])
+
+    async def get_oauth_url(
+        self,
+        redirect_uri: str,
+        state: str,
+        flow_params: Optional[dict] = None,
+    ) -> str:
+        raise NotImplementedError("Pluggy uses widget flow, not OAuth redirect")
+
+    async def handle_oauth_callback(self, code: str) -> ConnectionData:
+        """Handle widget callback. The 'code' parameter is the Pluggy Item ID."""
+        item_id = code
+        headers = await self._headers()
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            # Fetch item details
+            item_resp = await client.get(
+                f"{PLUGGY_API_BASE}/items/{item_id}",
+                headers=headers,
+            )
+            item_resp.raise_for_status()
+            item_data = item_resp.json()
+
+            # Fetch accounts for this item
+            accounts_resp = await client.get(
+                f"{PLUGGY_API_BASE}/accounts",
+                headers=headers,
+                params={"itemId": item_id},
+            )
+            accounts_resp.raise_for_status()
+            accounts_data = accounts_resp.json()
+
+        connector = item_data.get("connector", {})
+        institution_name = connector.get("name", "Unknown Bank")
+
+        raw_accounts = accounts_data.get("results", [])
+        account_list = []
+        for acc in raw_accounts:
+            account_list.append(_build_account_data(acc, self._map_account_type))
+        await _annotate_institutions(raw_accounts, account_list)
+
+        return ConnectionData(
+            external_id=item_id,
+            institution_name=institution_name,
+            credentials={"item_id": item_id},
+            accounts=account_list,
+            logo_url=_resolve_connector_logo(connector, raw_accounts),
+        )
+
+    async def get_institution_logo(self, credentials: dict) -> Optional[str]:
+        item_id = credentials["item_id"]
+        headers = await self._headers()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{PLUGGY_API_BASE}/items/{item_id}", headers=headers
+            )
+            resp.raise_for_status()
+            connector = resp.json().get("connector", {})
+            # The connector logo may be the demo placeholder; fetch accounts so
+            # the COMPE-code fallback can recover the real bank icon.
+            accts_resp = await client.get(
+                f"{PLUGGY_API_BASE}/accounts", headers=headers,
+                params={"itemId": item_id},
+            )
+            accts_resp.raise_for_status()
+            raw_accounts = accts_resp.json().get("results", [])
+        return _resolve_connector_logo(connector, raw_accounts)
+
+    async def get_accounts(self, credentials: dict) -> list[AccountData]:
+        item_id = credentials["item_id"]
+        headers = await self._headers()
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{PLUGGY_API_BASE}/accounts",
+                headers=headers,
+                params={"itemId": item_id},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        accounts = []
+        for acc in data.get("results", []):
+            accounts.append(_build_account_data(acc, self._map_account_type))
+        await _annotate_institutions(data.get("results", []), accounts)
+        return accounts
+
+    async def get_transactions(
+        self, credentials: dict, account_external_id: str,
+        since: Optional[date] = None, payee_source: str = "auto",
+    ) -> list[TransactionData]:
+        params: dict = {"accountId": account_external_id}
+        if since:
+            # Filter by Pluggy ingestion time, NOT transaction date.
+            # `dateFrom`/`dateTo` filter on `date` (when the txn
+            # happened), which silently drops transactions Pluggy
+            # ingests later but backdates — e.g. credit card bill
+            # payments dated to the bill close, or merchants that
+            # settle weeks late. `createdAtFrom` filters on Pluggy's
+            # row creation time, so any newly-ingested row is fetched
+            # regardless of date. v2 still supports it.
+            params["createdAtFrom"] = since.isoformat()
+        return await self._list_transactions(params, payee_source)
+
+    async def get_transactions_by_date(
+        self, credentials: dict, account_external_id: str,
+        date_from: date, payee_source: str = "auto",
+    ) -> list[TransactionData]:
+        # Rows keep their createdAt when they post, and v2 rejects updatedAtFrom,
+        # so the transaction date is the only way to find them again.
+        return await self._list_transactions(
+            {"accountId": account_external_id, "dateFrom": date_from.isoformat()},
+            payee_source,
+        )
+
+    async def _list_transactions(
+        self, base_params: dict, payee_source: str,
+    ) -> list[TransactionData]:
+        headers = await self._headers()
+        all_transactions: list[TransactionData] = []
+        after: Optional[str] = None
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                # v2 cursor-based listing. Pluggy deprecated v1 GET
+                # /transactions — it returns 410 ENDPOINT_DEPRECATED on newer
+                # API keys (rolled out per key). /v2/transactions pages via an
+                # opaque `after` cursor (returned in `next`) instead of
+                # page/pageSize.
+                params = dict(base_params)
+                if after:
+                    params["after"] = after
+
+                resp = await client.get(
+                    f"{PLUGGY_API_BASE}/v2/transactions",
+                    headers=headers,
+                    params=params,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+                results = data.get("results", [])
+                if not results:
+                    break
+
+                for txn in results:
+                    amount_raw = txn.get("amount", 0)
+                    amount = Decimal(str(abs(amount_raw)))
+
+                    # Use Pluggy's explicit type field when available
+                    pluggy_type = txn.get("type", "").upper()
+                    if pluggy_type == "DEBIT":
+                        txn_type = "debit"
+                    elif pluggy_type == "CREDIT":
+                        txn_type = "credit"
+                    else:
+                        txn_type = "credit" if amount_raw >= 0 else "debit"
+
+                    txn_date = date.fromisoformat(txn["date"][:10])
+
+                    # Pending vs booked status
+                    status = "pending" if txn.get("status") == "PENDING" else "posted"
+
+                    # Smart payee extraction (merchant → payment data → None)
+                    payee = self._extract_payee(txn, txn_type, payee_source)
+
+                    # Bank-provided conversion for international transactions
+                    amt_in_acct = txn.get("amountInAccountCurrency")
+                    amount_in_account_currency = (
+                        Decimal(str(abs(amt_in_acct))) if amt_in_acct is not None else None
+                    )
+
+                    # Installment metadata from creditCardMetadata (parcelamento).
+                    # Pluggy reports installment_number, total, original amount and
+                    # purchase date on each charge for CC connectors that support it.
+                    cc_meta = txn.get("creditCardMetadata") or {}
+                    inst_number = cc_meta.get("installmentNumber")
+                    inst_total = cc_meta.get("totalInstallments")
+                    inst_total_amount = cc_meta.get("totalAmount")
+                    inst_purchase_date_raw = cc_meta.get("purchaseDate")
+                    inst_purchase_date: Optional[date] = None
+                    if inst_purchase_date_raw:
+                        try:
+                            inst_purchase_date = date.fromisoformat(str(inst_purchase_date_raw)[:10])
+                        except ValueError:
+                            inst_purchase_date = None
+                    # Mercado Pago reports every installment not billed yet
+                    # with the purchase timestamp as its date, so a 10x
+                    # purchase lands whole in the month it was made. The
+                    # tell is `date` being an exact copy of `purchaseDate`,
+                    # time included: connectors that schedule installments
+                    # (Nubank) send a date of their own, even on the same
+                    # day. Such a row moves to the purchase day N-1 months
+                    # on, where Nubank puts the same installment. Posted rows
+                    # are never moved: Itaú sends billed installments with a
+                    # purchaseDate equal to their own charge date.
+                    if (
+                        status == "pending"
+                        and isinstance(inst_number, int)
+                        and inst_number > 1
+                        and inst_purchase_date is not None
+                        and txn.get("date") == inst_purchase_date_raw
+                    ):
+                        txn_date = _add_months(inst_purchase_date, inst_number - 1)
+                    inst_total_amount_dec = (
+                        Decimal(str(abs(inst_total_amount)))
+                        if inst_total_amount is not None
+                        else None
+                    )
+                    # Bill linkage: Pluggy stamps each charge with the id of
+                    # the bill it lands in. The sync layer resolves this to a
+                    # credit_card_bills FK; we just capture the string here.
+                    bill_external_id_raw = cc_meta.get("billId")
+                    bill_external_id = (
+                        str(bill_external_id_raw) if bill_external_id_raw else None
+                    )
+                    # Only a string can be a card number; mask_last4 would
+                    # turn a stray boolean into the ending "True".
+                    raw_card_number = cc_meta.get("cardNumber")
+                    card_masked_number = (
+                        mask_last4(raw_card_number)
+                        if isinstance(raw_card_number, str)
+                        else None
+                    )
+
+                    all_transactions.append(
+                        TransactionData(
+                            external_id=txn["id"],
+                            description=txn.get("description", ""),
+                            amount=amount,
+                            date=txn_date,
+                            type=txn_type,
+                            currency=txn.get("currencyCode"),
+                            amount_in_account_currency=amount_in_account_currency,
+                            pluggy_category=txn.get("category"),
+                            status=status,
+                            payee=payee,
+                            raw_data=txn,
+                            installment_number=inst_number if isinstance(inst_number, int) else None,
+                            total_installments=inst_total if isinstance(inst_total, int) else None,
+                            installment_total_amount=inst_total_amount_dec,
+                            installment_purchase_date=inst_purchase_date,
+                            bill_external_id=bill_external_id,
+                            card_masked_number=card_masked_number,
+                        )
+                    )
+
+                next_after = self._extract_after(data.get("next"))
+                if not next_after or next_after == after:
+                    break
+                after = next_after
+
+        return all_transactions
+
+    @staticmethod
+    def _extract_after(next_value: Optional[str]) -> Optional[str]:
+        """Pull the `after` cursor out of v2's `next` field.
+
+        Pluggy returns `next` as a URL carrying the cursor
+        (".../v2/transactions?accountId=...&after=<cursor>"), or null on the
+        last page. Returns None when there's no further page so the caller
+        stops — and never loops on a malformed value.
+        """
+        if not next_value:
+            return None
+        after_vals = parse_qs(urlparse(next_value).query).get("after")
+        return after_vals[0] if after_vals else None
+
+    async def refresh_credentials(self, credentials: dict) -> dict:
+        # Pluggy manages API keys at the provider level, not per-connection
+        return credentials
+
+    async def trigger_refresh(self, credentials: dict | None) -> RefreshOutcome:
+        """Trigger ``PATCH /items/{id}`` and poll the item until it leaves
+        the ``UPDATING`` state.
+
+        See https://docs.pluggy.ai/docs/item-lifecycle for the state machine.
+        Pluggy's own auto-sync runs daily; this triggers an on-demand pull so
+        Securo reads what the bank shows now, not what Pluggy last cached.
+        """
+        item_id = credentials.get("item_id") if credentials else None
+        if not item_id:
+            return "skipped"
+
+        headers = await self._headers()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                trigger_resp = await client.patch(
+                    f"{PLUGGY_API_BASE}/items/{item_id}",
+                    headers=headers,
+                    json={},
+                )
+            except httpx.HTTPError:
+                logger.warning("Pluggy refresh PATCH failed for item %s", item_id)
+                return "failed"
+
+            if trigger_resp.status_code == 400:
+                # Pluggy returns 400 for several distinct cases. Only treat
+                # the explicit MFA-related codes as "needs_user_action" — the
+                # others (MeuPluggy-managed items that can't be PATCHed,
+                # consecutive-failure backoffs, etc.) are transient or
+                # outside the user's control. For those, fall through to a
+                # read of cached data.
+                body: dict = {}
+                try:
+                    body = trigger_resp.json()
+                except ValueError:
+                    pass
+                code_desc = str(body.get("codeDescription") or "").upper()
+                logger.info(
+                    "Pluggy refresh rejected for item %s (code=%s): %s",
+                    item_id,
+                    code_desc or "<no code>",
+                    trigger_resp.text[:200],
+                )
+                if code_desc in _PLUGGY_REFRESH_USER_ACTION_CODES:
+                    return "needs_user_action"
+                return "failed"
+            if trigger_resp.status_code >= 400:
+                logger.warning(
+                    "Pluggy refresh returned %s for item %s: %s",
+                    trigger_resp.status_code,
+                    item_id,
+                    trigger_resp.text[:200],
+                )
+                return "failed"
+
+            deadline = time.monotonic() + PLUGGY_REFRESH_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                await asyncio.sleep(PLUGGY_REFRESH_POLL_INTERVAL)
+                try:
+                    status_resp = await client.get(
+                        f"{PLUGGY_API_BASE}/items/{item_id}", headers=headers
+                    )
+                except httpx.HTTPError:
+                    continue  # transient — retry until deadline
+                if status_resp.status_code >= 400:
+                    logger.warning(
+                        "Pluggy item poll returned %s for %s",
+                        status_resp.status_code,
+                        item_id,
+                    )
+                    return "failed"
+
+                item = status_resp.json() or {}
+                status = (item.get("status") or "").upper()
+                if status == "UPDATING":
+                    continue
+                if status not in _PLUGGY_TERMINAL_STATUSES:
+                    # Unknown status — be conservative.
+                    return "failed"
+                if status == "UPDATED":
+                    return "refreshed"
+                if status == "WAITING_USER_INPUT":
+                    return "needs_user_action"
+                if status == "LOGIN_ERROR":
+                    return "needs_user_action"
+                # OUTDATED: previous sync failed but credentials were valid.
+                # Surfacing this as a hard error would hide otherwise-readable
+                # cached data, so treat as a soft failure and read what we have.
+                return "failed"
+
+            logger.info(
+                "Pluggy refresh for item %s timed out after %ss; "
+                "proceeding with cached data",
+                item_id,
+                PLUGGY_REFRESH_TIMEOUT_SECONDS,
+            )
+            return "failed"
+
+    async def get_holdings(self, credentials: dict) -> list[HoldingData]:
+        """Fetch investment holdings from Pluggy's /investments endpoint.
+
+        /accounts only returns BANK/CREDIT types — brokerage positions,
+        fixed income, funds, pensions, etc. live under /investments and
+        come back with richer fields (quantity, unit price, profit,
+        maturity). We normalize to HoldingData; the rest goes into
+        `metadata` so downstream code doesn't leak Pluggy specifics.
+        """
+        item_id = credentials["item_id"]
+        headers = await self._headers()
+        holdings: list[HoldingData] = []
+        # Every exchange-traded holding of the item with its trades and their
+        # `expenses` blocks: one brokerage note's fee spans all tickers traded
+        # that day (_split_note_fees), so the trades are only handed out once
+        # every position of the item has answered.
+        traded: list[tuple[HoldingData, list[tuple[HoldingTradeData, object]]]] = []
+        trades_unknown = False
+        page = 1
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                resp = await client.get(
+                    f"{PLUGGY_API_BASE}/investments",
+                    headers=headers,
+                    params={"itemId": item_id, "pageSize": 500, "page": page},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+                results = data.get("results", [])
+                for inv in results:
+                    holding = _build_holding_data(inv)
+                    if (
+                        not trades_unknown
+                        and (inv.get("type") or "").upper() in _EXCHANGE_TRADED_TYPES
+                    ):
+                        rows = await self._fetch_investment_trades(
+                            client, headers, str(inv["id"])
+                        )
+                        if rows is None:
+                            trades_unknown = True
+                        else:
+                            traded.append((holding, rows))
+                    holdings.append(holding)
+
+                total_pages = data.get("totalPages", 1)
+                if page >= total_pages or not results:
+                    break
+                page += 1
+
+        # A position whose trades could not be read hides its share of every
+        # note it was on, and the others would take the whole fee. Report
+        # every exchange-traded position's trades as unknown instead, so the
+        # sync keeps the ledgers it has until a run reads them all.
+        if trades_unknown:
+            return holdings
+        _split_note_fees([row for _, rows in traded for row in rows])
+        for holding, rows in traded:
+            holding.trades = [trade for trade, _ in rows]
+        return holdings
+
+    async def get_holding_trades(
+        self, credentials: dict, holdings: list[HoldingData]
+    ) -> dict[str, list[HoldingTradeData]]:
+        """Fetch each holding's buys and sells from
+        /investments/{id}/transactions, which returns all the history Pluggy
+        has. A failed request is logged and only leaves that holding out."""
+        headers = await self._headers()
+        semaphore = asyncio.Semaphore(5)
+
+        async def fetch(client: httpx.AsyncClient, holding_id: str) -> list[HoldingTradeData]:
+            trades: list[HoldingTradeData] = []
+            page = 1
+            async with semaphore:
+                while True:
+                    resp = await client.get(
+                        f"{PLUGGY_API_BASE}/investments/{holding_id}/transactions",
+                        headers=headers,
+                        params={"pageSize": 500, "page": page},
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    results = data.get("results") if isinstance(data, dict) else None
+                    if not isinstance(results, list):
+                        # Not an empty history: recording one would stop
+                        # asking for this holding until its position moves.
+                        raise ValueError(
+                            f"Pluggy returned no trade list for investment {holding_id}"
+                        )
+                    for raw in results:
+                        trade = _build_holding_trade_data(raw)
+                        if trade is not None:
+                            trades.append(trade)
+                    if page >= data.get("totalPages", 1) or not results:
+                        break
+                    page += 1
+            return trades
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            results = await asyncio.gather(
+                *(fetch(client, holding.external_id) for holding in holdings),
+                return_exceptions=True,
+            )
+        trades_by_holding: dict[str, list[HoldingTradeData]] = {}
+        for holding, result in zip(holdings, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                logger.warning(
+                    "Failed to fetch trades for Pluggy investment %s: %s",
+                    holding.external_id,
+                    result,
+                )
+                continue
+            trades_by_holding[holding.external_id] = result
+        return trades_by_holding
+
+    async def _fetch_investment_trades(
+        self, client: httpx.AsyncClient, headers: dict, investment_id: str
+    ) -> Optional[list[tuple[HoldingTradeData, object]]]:
+        """Buys and sells Pluggy reports for one exchange-traded position.
+
+        They feed the asset ledger, which derives the average price, cost
+        basis and realized gain (the /investments payload carries no cost
+        for equities). Only exchange-traded positions are asked: their
+        quantity and unit price mean shares and price per share, so the
+        trades replay onto the reported position. Returns None when the
+        endpoint fails, so the sync keeps the ledger it already has instead
+        of reading the failure as "no trades". A response that is not a page
+        of rows counts as a failure too.
+
+        Each trade comes paired with its raw `expenses` block: the fee there
+        is per brokerage note, and get_holdings splits it across the note.
+        """
+        rows: list[tuple[HoldingTradeData, object]] = []
+        page = 1
+        try:
+            while True:
+                resp = await client.get(
+                    f"{PLUGGY_API_BASE}/investments/{investment_id}/transactions",
+                    headers=headers,
+                    params={"pageSize": 500, "page": page},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                results = data.get("results") if isinstance(data, dict) else None
+                if not isinstance(results, list):
+                    raise ValueError("response has no list of results")
+                for tx in results:
+                    if not isinstance(tx, dict):
+                        continue
+                    trade = _build_trade_data(tx)
+                    if trade is not None:
+                        rows.append((trade, tx.get("expenses")))
+                if not results:
+                    break
+                total_pages = data.get("totalPages", 1)
+                # Unreadable paging could hide later pages: a dropped
+                # buy/sell pair leaves the quantity unchanged, so the
+                # partial history would still reconcile.
+                if isinstance(total_pages, bool) or not isinstance(total_pages, int) or total_pages < 1:
+                    raise ValueError(f"invalid totalPages {total_pages!r}")
+                if page >= total_pages:
+                    break
+                page += 1
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Pluggy investment transactions unavailable for %s: %s", investment_id, exc
+            )
+            return None
+        return rows
+
+    async def get_bills(self, credentials: dict, account_external_id: str) -> list[BillData]:
+        """Fetch credit-card bills from Pluggy /bills.
+
+        Pluggy only exposes /bills on Regulado (Open Finance) connections.
+        For non-regulated connectors the request returns 4xx — we let the
+        error propagate so the sync layer can decide whether to fall back
+        to locally-computed cycle math (compute_effective_date).
+        """
+        headers = await self._headers()
+        bills: list[BillData] = []
+        page = 1
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                resp = await client.get(
+                    f"{PLUGGY_API_BASE}/bills",
+                    headers=headers,
+                    params={
+                        "accountId": account_external_id,
+                        "pageSize": 500,
+                        "page": page,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+                results = data.get("results", [])
+                for raw in results:
+                    bill = _build_bill_data(raw)
+                    if bill is not None:
+                        bills.append(bill)
+
+                total_pages = data.get("totalPages", 1)
+                if page >= total_pages or not results:
+                    break
+                page += 1
+
+        return bills
+
+    @staticmethod
+    def _extract_payee(txn: dict, txn_type: str, payee_source: str = "auto") -> Optional[str]:
+        """Extract payee name based on configured source."""
+        if payee_source == "none":
+            return None
+        if payee_source == "description":
+            return txn.get("description")
+        if payee_source == "merchant":
+            merchant = txn.get("merchant")
+            if merchant:
+                return merchant.get("name") or merchant.get("businessName")
+            return None
+        if payee_source == "payment_data":
+            payment_data = txn.get("paymentData")
+            if not payment_data:
+                return None
+            if txn_type == "debit":
+                receiver = payment_data.get("receiver")
+                if receiver:
+                    return receiver.get("name") or (receiver.get("documentNumber") or {}).get("value")
+            else:
+                payer = payment_data.get("payer")
+                if payer:
+                    return payer.get("name") or (payer.get("documentNumber") or {}).get("value")
+            return None
+
+        # "auto" — original priority chain: merchant > payment_data > None
+        merchant = txn.get("merchant")
+        if merchant:
+            name = merchant.get("name") or merchant.get("businessName")
+            if name:
+                return name
+
+        payment_data = txn.get("paymentData")
+        if payment_data:
+            if txn_type == "debit":
+                receiver = payment_data.get("receiver")
+                if receiver:
+                    name = receiver.get("name")
+                    if name:
+                        return name
+                    doc = receiver.get("documentNumber")
+                    if doc and doc.get("value"):
+                        return doc["value"]
+            else:
+                payer = payment_data.get("payer")
+                if payer:
+                    name = payer.get("name")
+                    if name:
+                        return name
+                    doc = payer.get("documentNumber")
+                    if doc and doc.get("value"):
+                        return doc["value"]
+
+        return None
+
+    @staticmethod
+    def _map_account_type(pluggy_type: str, pluggy_subtype: Optional[str] = None) -> str:
+        # Pluggy reports both checking and savings accounts as BANK, with the
+        # distinction carried in subtype (e.g. SAVINGS_ACCOUNT). Prefer the
+        # subtype so a savings account is not displayed as checking.
+        if (pluggy_subtype or "").upper() in {"SAVINGS", "SAVINGS_ACCOUNT"}:
+            return "savings"
+        mapping = {
+            "BANK": "checking",
+            "CREDIT": "credit_card",
+            "SAVINGS": "savings",
+        }
+        return mapping.get(pluggy_type.upper(), "checking")
